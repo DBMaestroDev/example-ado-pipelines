@@ -146,3 +146,15 @@ This is the setup for a project where several development streams share one DBma
 `rs` is never a target: no build reads its schema and no deployment depends on it. It stays in the project because DBmaestro requires a Release Source environment. Don't run DBmaestro's standard Build (Latest Revision or Tasks) on such a project: those compare against `rs`, which this workflow never updates.
 
 **ADO environments to create** (each with an Approval check): `qa01-pre-approval`, `qa02-pre-approval`, `qa03-pre-approval`, `stg-pre-approval`, `prod-pre-approval`, `trn-pre-approval`, `trn-review-package`. Add the names to the `$environments` list in `create-environments.ps1` to create them the same way as the Example ones.
+
+**Per-pipeline setup.** Each of the three pipelines needs:
+
+- the YAML file on its own stream branch (ADO reads a CI-triggered pipeline's YAML from the branch that was pushed). The three files can live on all three branches; the `/*.yml` exclusion keeps edits to them from starting a run.
+- the pipeline variables `DBMAESTRO_SERVER` (for example `dop.dbmaestro.local:8017`) and `DBMAESTRO_ACCESS_TOKEN_FILE_PATH` (the folder on the agent that holds `agentcli.props`). The template reads both but doesn't define them.
+- permission to use the seven ADO environments, the agent pool and the GitHub service connection.
+
+**Token file.** Create `agentcli.props` on the agent machine with `java -jar DBmaestroAgent.jar -Login -Server <server> -AuthType DBmaestroAccount -UserName <user> -Password <password> -AccessTokenFilePath <folder>`. Other commands given credentials and `-AccessTokenFilePath` don't write it. A token file written for an older DOP installation can stop working after an upgrade ("Decrypt failed: Decrypted value is not a valid JWT"); run `-Login` again.
+
+**A merge forward that changes no files doesn't start a run.** ADO's path filter needs at least one changed file outside `/*.yml`. When the merged branch brings nothing new (for example the same change was already made on both branches), run the pipeline manually.
+
+**Tested end to end** in Azure DevOps against DOP 26.4.0.14324 (`arch-db`, Example project): a push to `dev01` deployed `qa01` to `trn`. A push to `dev02` deployed `qa02` and was then stopped at `stg` with "Merge forward first … origin/dev01". After `dev01` was merged into `dev02`, the run passed every check, deployed `stg` to `trn`, and skipped `qa02` with "Nothing to deploy" because qa02 already matched.
