@@ -1,5 +1,5 @@
 # Reusable "state-based release" pipeline template.
-# Version: 2.0.0
+# Version: 2.1.0
 #
 # Builds via DBmaestro's *state-based* CustomBuild mode, which diffs the source commit
 # against each target environment's CURRENT LIVE STATE, so every environment
@@ -24,6 +24,12 @@
 #   stage                       Stage id prefix, letters/digits/_ only (required)
 #   preApprovalEnvironment      ADO Environment for the gate before the build (required)
 #   reviewPackageEnvironment    ADO Environment for an extra gate between build and upgrade (optional)
+#   sourceEnv                   build from this environment's LIVE schema instead of the commit
+#                               (optional; "live promotion"). Must name an EARLIER target, e.g.
+#                               stg with sourceEnv qa01. Before the build, the template checks that
+#                               the source environment has received no other deployment since this
+#                               run's Upgrade stage for it (otherwise the promoted state would not
+#                               be what this run tested). Targets without sourceEnv build from the commit.
 #   mergeForwardCheck           true for environments shared by several branches/pipelines (optional):
 #                               - before the build, the commit of the newest package this workflow
 #                                 deployed to the target (read from the project's activity log,
@@ -129,9 +135,17 @@ stages:
       dependsOn:
         - ${{ target.stage }}PreApproval
         - Init   # needed so stageDependencies.Init... resolves below - execution order is unaffected, it already runs first
+        - ${{ if target.sourceEnv }}:
+          - ${{ each src in parameters.targets }}:
+            - ${{ if eq(src.env, target.sourceEnv) }}:
+              - Upgrade${{ src.stage }}   # for stageDependencies below; it already ran earlier
       condition: succeeded()
       variables:
         commitHash: $[ stageDependencies.Init.Init.outputs['resolve.commitHash'] ]
+        ${{ if target.sourceEnv }}:
+          ${{ each src in parameters.targets }}:
+            ${{ if eq(src.env, target.sourceEnv) }}:
+              sourceState: $[ stageDependencies.Upgrade${{ src.stage }}.Upgrade${{ src.stage }}.outputs['envState.envState'] ]
       jobs:
         - job: Build${{ target.stage }}
           pool: ${{ parameters.runnerPool }}
@@ -199,26 +213,66 @@ stages:
             - ${{ else }}:
               - checkout: none
 
+            - ${{ if target.sourceEnv }}:
+              - pwsh: |
+                  $ErrorActionPreference = "Stop"
+                  $srcName = "${{ target.sourceEnv }}"
+                  if ([string]::IsNullOrWhiteSpace($env:SOURCESTATE)) {
+                    Write-Host "##vso[task.logissue type=warning]$srcName is not an earlier target of this pipeline, so this run has no recorded state for it - source check skipped."
+                    exit 0
+                  }
+                  $file = Join-Path "$(Agent.TempDirectory)" "activities-source.json"
+                  java -jar "${{ parameters.agentJarPath }}" -GetActivities `
+                    -ProjectName "${{ parameters.dBmaestroProjectName }}" `
+                    -LimitResultNumber 1000 `
+                    -FilePath "$file" `
+                    -Server "$(DBMAESTRO_SERVER)" `
+                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
+                    Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
+                    exit 1
+                  }
+                  # Same filter as the merge-forward check.
+                  $deployed = @((Get-Content -Raw $file | ConvertFrom-Json) |
+                    ForEach-Object { $_ } |
+                    Where-Object { $_.EnvironmentName -eq $srcName -and $_.Status -eq "Success" -and
+                                   -not [string]::IsNullOrWhiteSpace($_.VersionName) } |
+                    Sort-Object { [datetime]$_.Date } -Descending)
+                  $newest = if ($deployed.Count -gt 0) { $deployed[0].VersionName } else { "(none)" }
+                  if ($newest -ne $env:SOURCESTATE) {
+                    Write-Host "##vso[task.logissue type=error]$srcName changed since this run upgraded it: it received '$newest' (it had '$env:SOURCESTATE'). Promoting it now would carry changes this run did not test - run the pipeline again."
+                    exit 1
+                  }
+                  Write-Host "$srcName unchanged since this run upgraded it (newest package: $newest)."
+                displayName: 'Confirm ${{ target.sourceEnv }} unchanged since its upgrade'
+
             - pwsh: |
                 $ErrorActionPreference = "Stop"
                 $packageName = "$(commitHash)-" + ("${{ target.env }}" -replace ' ', '-')
                 Write-Host "Package name resolved: $packageName"
                 Write-Host "##vso[task.setvariable variable=packageName;isOutput=true]$packageName"
 
-                $branchArgs = @()
-                if ("${{ parameters.sourceBranchName }}") {
-                  $branchArgs = @("-SourceBranchName", "${{ parameters.sourceBranchName }}")
+                # Live promotion (sourceEnv set): the previous environment's live schema is the source.
+                # Otherwise: the commit, read from the repository of sourceEnvName.
+                $liveSource = "${{ target.sourceEnv }}"
+                if ($liveSource) {
+                  $sourceArgs = @("-SourceEnvName", $liveSource, "-SourceVersionType", "Live Version")
+                  $sourceLabel = $liveSource
+                } else {
+                  $sourceArgs = @("-SourceEnvName", "${{ parameters.sourceEnvName }}", "-SourceVersionType", "Specific Commit")
+                  if ("${{ parameters.sourceBranchName }}") {
+                    $sourceArgs += @("-SourceBranchName", "${{ parameters.sourceBranchName }}")
+                  }
+                  $sourceLabel = "commit $(commitHash)"
                 }
 
                 # Output is captured to tell "package created" from "no differences": in the
                 # latter case CustomBuild exits 0 without creating a package.
                 java -jar "${{ parameters.agentJarPath }}" -CustomBuild `
                   -SourceProjectName "${{ parameters.dBmaestroProjectName }}" `
-                  -SourceEnvName "${{ parameters.sourceEnvName }}" `
-                  @branchArgs `
+                  @sourceArgs `
                   -TargetProjectName "${{ parameters.dBmaestroProjectName }}" `
                   -TargetEnvName "${{ target.env }}" `
-                  -SourceVersionType "Specific Commit" `
                   -TargetVersionType "Live Version" `
                   -CreatePackage True `
                   -PackageName "$packageName" `
@@ -233,11 +287,14 @@ stages:
                 }
                 $created = [bool]($cliOut | Select-String -SimpleMatch "Package $packageName created successfully")
                 if (-not $created) {
-                  Write-Host "##vso[task.logissue type=warning]No package created: ${{ target.env }} already matches commit $(commitHash). The upgrade will have nothing to deploy."
+                  Write-Host "##vso[task.logissue type=warning]No package created: ${{ target.env }} already matches $sourceLabel. The upgrade will have nothing to deploy."
                 }
                 Write-Host "##vso[task.setvariable variable=packageCreated;isOutput=true]$($created.ToString().ToLower())"
               name: build
-              displayName: 'CustomBuild: Commit -> ${{ target.env }}'
+              ${{ if target.sourceEnv }}:
+                displayName: 'CustomBuild: ${{ target.sourceEnv }} (live) -> ${{ target.env }}'
+              ${{ else }}:
+                displayName: 'CustomBuild: Commit -> ${{ target.env }}'
 
     # ----------------------------------------------------------------
     - ${{ if target.reviewPackageEnvironment }}:
@@ -309,7 +366,7 @@ stages:
             - pwsh: |
                 $ErrorActionPreference = "Stop"
                 if ($env:PACKAGECREATED -ne "true") {
-                  Write-Host "Nothing to deploy: the build found no differences between commit and ${{ target.env }}."
+                  Write-Host "Nothing to deploy: the build found no differences between the source and ${{ target.env }}."
                   exit 0
                 }
                 java -jar "${{ parameters.agentJarPath }}" -RunPackageAsAdHoc `
@@ -325,3 +382,30 @@ stages:
                   exit $LASTEXITCODE
                 }
               displayName: 'Upgrade: ${{ target.env }}'
+
+            # Record what this environment holds now, for a later target that promotes from it.
+            - ${{ if containsValue(parameters.targets.*.sourceEnv, target.env) }}:
+              - pwsh: |
+                  $ErrorActionPreference = "Stop"
+                  $envName = "${{ target.env }}"
+                  $file = Join-Path "$(Agent.TempDirectory)" "activities-after-upgrade.json"
+                  java -jar "${{ parameters.agentJarPath }}" -GetActivities `
+                    -ProjectName "${{ parameters.dBmaestroProjectName }}" `
+                    -LimitResultNumber 1000 `
+                    -FilePath "$file" `
+                    -Server "$(DBMAESTRO_SERVER)" `
+                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
+                    Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
+                    exit 1
+                  }
+                  $deployed = @((Get-Content -Raw $file | ConvertFrom-Json) |
+                    ForEach-Object { $_ } |
+                    Where-Object { $_.EnvironmentName -eq $envName -and $_.Status -eq "Success" -and
+                                   -not [string]::IsNullOrWhiteSpace($_.VersionName) } |
+                    Sort-Object { [datetime]$_.Date } -Descending)
+                  $newest = if ($deployed.Count -gt 0) { $deployed[0].VersionName } else { "(none)" }
+                  Write-Host "$envName now holds: $newest"
+                  Write-Host "##vso[task.setvariable variable=envState;isOutput=true]$newest"
+                name: envState
+                displayName: 'Record ${{ target.env }} state for promotion'

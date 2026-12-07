@@ -8,7 +8,8 @@
 # Trigger: any push to dev02 - in practice the merge of an approved pull
 # request into dev02 (set a branch policy on dev02 to require one).
 #
-# Chain: qa02 (this stream's own QA) -> stg -> prod -> trn (shared by all
+# Chain: qa02 (this stream's own QA, built from the commit) -> stg -> prod -> trn
+# (each built from the previous environment's live schema) (shared by all
 # three streams; Review Package gate before the trn upgrade). rs stays in
 # the DBmaestro project as the repository-connected source environment but
 # is never deployed to. See state-based-workflow.md section 6.
@@ -45,14 +46,17 @@ extends:
         preApprovalEnvironment: 'qa02-pre-approval'
       - env: 'stg'
         stage: Stg
+        sourceEnv: 'qa02'          # live promotion: stg is built from qa02's live schema
         preApprovalEnvironment: 'stg-pre-approval'
         mergeForwardCheck: true
       - env: 'prod'
         stage: Prod
+        sourceEnv: 'stg'
         preApprovalEnvironment: 'prod-pre-approval'
         mergeForwardCheck: true
       - env: 'trn'
         stage: Trn
+        sourceEnv: 'prod'
         preApprovalEnvironment: 'trn-pre-approval'
         reviewPackageEnvironment: 'trn-review-package'
         mergeForwardCheck: true
