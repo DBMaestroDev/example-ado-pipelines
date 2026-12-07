@@ -60,7 +60,7 @@ For each of `Release-Source-pre-approval`, `UAT_Env_1-pre-approval`, `Pre_Prod_E
 
 `ad-hoc-workflow.yml` only uses the four pre-approval gates. `state-based-workflow.yml` uses all five — it reuses the same four pre-approval environments, plus its own `Prod_Env_1-review-package` gate before the final upgrade.
 
-> **Different names?** Override `releaseSourcePreApprovalEnvironment`/`uatEnv1PreApprovalEnvironment`/`preProdEnv1PreApprovalEnvironment`/`prodEnv1PreApprovalEnvironment`/`prodEnv1ReviewPackageEnvironment` in the wrapper YAML's `extends: parameters:` block — no template edit needed.
+> **Different names?** For `state-based-workflow.yml`, pass a `targets` list in the wrapper YAML's `extends: parameters:` block (each entry names its own `preApprovalEnvironment`/`reviewPackageEnvironment`, see `state-based-workflow.md` section 2); for `ad-hoc-workflow.yml`, override its four `*PreApprovalEnvironment` parameters — no template edit needed.
 >
 > **More gates?** (e.g. an extra environment ahead of Prod_Env_1) That does require editing `azure-devops/templates/state-based-workflow.template.yml`/`ad-hoc-workflow.template.yml` directly — add a new stage, wire its `dependsOn`, and add a parameter for its environment name. This affects every DBmaestro project's source-control repo that extends the template.
 

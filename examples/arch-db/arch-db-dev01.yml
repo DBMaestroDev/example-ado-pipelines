@@ -1,0 +1,58 @@
+# arch-db, stream dev01: state-based release pipeline (one of three, one per stream).
+#
+# Copy this file to the ROOT of the arch-db source-control repository and
+# create an ADO pipeline from it. All three stream pipelines share one
+# DBmaestro project (arch-db, Sandbox source-control architecture) and one
+# Git repo; they differ only in the branch they trigger on and their QA env.
+#
+# Trigger: any push to dev01 - in practice the merge of an approved pull
+# request into dev01 (set a branch policy on dev01 to require one).
+#
+# Chain: qa01 (this stream's own QA) -> stg -> prod -> trn (shared by all
+# three streams; Review Package gate before the trn upgrade). rs stays in
+# the DBmaestro project as the repository-connected source environment but
+# is never deployed to. See state-based-workflow.md section 6.
+
+trigger:
+  branches:
+    include:
+      - dev01
+  paths:
+    exclude:
+      - /*.yml   # root-level pipeline definitions - changes to the pipeline
+                 # code itself shouldn't trigger a release run
+
+pr: none
+
+resources:
+  repositories:
+    - repository: adoPipelines
+      type: github
+      name: DBMaestroDev/example-ado-pipelines
+      endpoint: 'DBMaestroDev'
+      ref: refs/heads/main
+
+extends:
+  template: azure-devops/templates/state-based-workflow.template.yml@adoPipelines
+  parameters:
+    dBmaestroProjectName: 'arch-db'
+    runnerPool: 'dbmaestro-windows'
+    sourceEnvName: 'rs'           # repository-connected env; CustomBuild reads the commit from Git, not from rs's schema
+    sourceBranchName: 'dev01'
+    targets:
+      - env: 'qa01'
+        stage: Qa
+        preApprovalEnvironment: 'qa01-pre-approval'
+      - env: 'stg'
+        stage: Stg
+        preApprovalEnvironment: 'stg-pre-approval'
+        mergeForwardCheck: true
+      - env: 'prod'
+        stage: Prod
+        preApprovalEnvironment: 'prod-pre-approval'
+        mergeForwardCheck: true
+      - env: 'trn'
+        stage: Trn
+        preApprovalEnvironment: 'trn-pre-approval'
+        reviewPackageEnvironment: 'trn-review-package'
+        mergeForwardCheck: true

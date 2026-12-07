@@ -1,23 +1,41 @@
 # Reusable "state-based release" pipeline template.
-# Version: 1.0.0
+# Version: 2.0.0
 #
 # Builds via DBmaestro's *state-based* CustomBuild mode, which diffs the source commit
 # against each target environment's CURRENT LIVE STATE, so every environment
 # needs its own package. Hence N independent build-then-upgrade cycles - one
-# per environment - each with an inline `java -jar ... -CustomBuild` call
+# per target - each with an inline `java -jar ... -CustomBuild` call
 # (no queued build pipeline).
 #
-# Chain: Init (resolve commit hash once) -> Release Source Pre-Approval ->
-# Release Source Build -> Upgrade Release Source -> UAT_Env_1 Pre-Approval ->
-# ... (same 3-stage shape for Release Source, UAT_Env_1, Pre_Prod_Env_1;
-# Prod_Env_1 adds a 4th "Review Package" approval gate before its upgrade).
+# Chain: Init (resolve commit hash once), then for every entry of `targets`,
+# in order: Pre-Approval gate -> Build -> [Review Package gate] -> Upgrade.
+# The default `targets` reproduce the 1.x chain (Release Source, UAT_Env_1,
+# Pre_Prod_Env_1, Prod_Env_1 with a Review Package gate), so a wrapper that
+# passes only dBmaestroProjectName/runnerPool behaves as before.
 # Each approval is an ADO Environment with a manual Approval check
-# (Pipelines -> Environments). Pre-approval gates reuse the same
-# "<Env>-pre-approval" environments already provisioned for
-# ad-hoc-workflow.yml.
+# (Pipelines -> Environments).
 #
-# Package naming: "<7 char short commit hash>-<TargetEnvName>", e.g.
-# "50f5aac-Release-Source" - all packages from one run share the commit hash.
+# Package naming: "<7 char short commit hash>-<TargetEnvName with spaces as
+# dashes>", e.g. "50f5aac-Release-Source" - all packages from one run share
+# the commit hash.
+#
+# targets: list of objects, one per target environment, in promotion order:
+#   env                         DBmaestro environment name (required)
+#   stage                       Stage id prefix, letters/digits/_ only (required)
+#   preApprovalEnvironment      ADO Environment for the gate before the build (required)
+#   reviewPackageEnvironment    ADO Environment for an extra gate between build and upgrade (optional)
+#   mergeForwardCheck           true for environments shared by several branches/pipelines (optional):
+#                               - before the build, the commit of the newest package this workflow
+#                                 deployed to the target (read from the project's activity log,
+#                                 -GetActivities) must be an ancestor of HEAD
+#                                 (otherwise this run would remove another stream's changes);
+#                               - before the upgrade, the target must not have received another
+#                                 package since this run's build.
+#
+# sourceEnvName selects the Git repository CustomBuild reads the commit from:
+# any environment of the project whose schema is connected to the repository
+# (in a Sandbox project, e.g. the Release Source env). sourceBranchName, when
+# set, is passed as -SourceBranchName.
 #
 # NOTE - Windows agents:
 # All steps use the `pwsh:` task (PowerShell 7+) rather than `bash:` - Windows
@@ -39,25 +57,31 @@ parameters:
     displayName: 'Path to DBmaestroAgent.jar on the runner, used by the inline CustomBuild calls'
     type: string
     default: 'C:\Program Files (x86)\DBmaestro\DOP Server\Agent\DBmaestroAgent.jar'
-  - name: releaseSourcePreApprovalEnvironment
-    displayName: 'Pre-upgrade approval gate environment - reuses the existing Release Source pre-approval environment'
+  - name: sourceEnvName
+    displayName: 'CustomBuild -SourceEnvName: an environment whose schema is connected to the Git repository'
     type: string
-    default: 'Release-Source-pre-approval'
-  - name: uatEnv1PreApprovalEnvironment
-    displayName: 'Pre-upgrade approval gate environment - reuses the existing UAT_Env_1 pre-approval environment'
+    default: 'Dev_Env_1'
+  - name: sourceBranchName
+    displayName: 'CustomBuild -SourceBranchName (empty = not passed, DBmaestro uses the environment''s branch)'
     type: string
-    default: 'UAT_Env_1-pre-approval'
-  - name: preProdEnv1PreApprovalEnvironment
-    displayName: 'Pre-upgrade approval gate environment - reuses the existing Pre_Prod_Env_1 pre-approval environment'
-    type: string
-    default: 'Pre_Prod_Env_1-pre-approval'
-  - name: prodEnv1ReviewPackageEnvironment
-    type: string
-    default: 'Prod_Env_1-review-package'
-  - name: prodEnv1PreApprovalEnvironment
-    displayName: 'Pre-upgrade approval gate environment - reuses the existing Prod_Env_1 pre-approval environment'
-    type: string
-    default: 'Prod_Env_1-pre-approval'
+    default: ''
+  - name: targets
+    displayName: 'Target environments in promotion order (see header)'
+    type: object
+    default:
+      - env: 'Release Source'
+        stage: ReleaseSource
+        preApprovalEnvironment: 'Release-Source-pre-approval'
+      - env: 'UAT_Env_1'
+        stage: UatEnv1
+        preApprovalEnvironment: 'UAT_Env_1-pre-approval'
+      - env: 'Pre_Prod_Env_1'
+        stage: PreProdEnv1
+        preApprovalEnvironment: 'Pre_Prod_Env_1-pre-approval'
+      - env: 'Prod_Env_1'
+        stage: ProdEnv1
+        preApprovalEnvironment: 'Prod_Env_1-pre-approval'
+        reviewPackageEnvironment: 'Prod_Env_1-review-package'
 
 stages:
   # ------------------------------------------------------------------
@@ -80,349 +104,224 @@ stages:
             name: resolve
             displayName: 'Resolve short commit hash'
 
-  # ------------------------------------------------------------------
-  - stage: ReleaseSourcePreApproval
-    displayName: 'Release Source - Pre-Approval Gate'
-    dependsOn: Init
-    condition: succeeded()
-    jobs:
-      - deployment: ReleaseSourcePreApprovalGate
-        displayName: 'Await Release Source pre-approval'
-        environment: ${{ parameters.releaseSourcePreApprovalEnvironment }}
-        pool: ${{ parameters.runnerPool }}
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - pwsh: Write-Host "Release Source pre-approval granted - proceeding to build package."
-                  displayName: 'Gate passed'
+  # Stages without dependsOn run after the stage defined just before them, so
+  # each target's Pre-Approval gate waits for the previous target's Upgrade.
+  - ${{ each target in parameters.targets }}:
+    # ----------------------------------------------------------------
+    - stage: ${{ target.stage }}PreApproval
+      displayName: '${{ target.env }} - Pre-Approval Gate'
+      condition: succeeded()
+      jobs:
+        - deployment: ${{ target.stage }}PreApprovalGate
+          displayName: 'Await ${{ target.env }} pre-approval'
+          environment: ${{ target.preApprovalEnvironment }}
+          pool: ${{ parameters.runnerPool }}
+          strategy:
+            runOnce:
+              deploy:
+                steps:
+                  - pwsh: Write-Host "${{ target.env }} pre-approval granted - proceeding to build package."
+                    displayName: 'Gate passed'
 
-  # ------------------------------------------------------------------
-  - stage: BuildReleaseSource
-    displayName: 'Release Source - Build Package'
-    dependsOn:
-      - ReleaseSourcePreApproval
-      - Init   # needed so stageDependencies.Init... resolves below - execution order is unaffected, it already runs first
-    condition: succeeded()
-    variables:
-      commitHash: $[ stageDependencies.Init.Init.outputs['resolve.commitHash'] ]
-    jobs:
-      - job: BuildReleaseSource
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              $packageName = "$(commitHash)-Release-Source"
-              Write-Host "Package name resolved: $packageName"
-              Write-Host "##vso[task.setvariable variable=packageName;isOutput=true]$packageName"
+    # ----------------------------------------------------------------
+    - stage: Build${{ target.stage }}
+      displayName: '${{ target.env }} - Build Package'
+      dependsOn:
+        - ${{ target.stage }}PreApproval
+        - Init   # needed so stageDependencies.Init... resolves below - execution order is unaffected, it already runs first
+      condition: succeeded()
+      variables:
+        commitHash: $[ stageDependencies.Init.Init.outputs['resolve.commitHash'] ]
+      jobs:
+        - job: Build${{ target.stage }}
+          pool: ${{ parameters.runnerPool }}
+          workspace:
+            clean: all
+          steps:
+            - ${{ if eq(target.mergeForwardCheck, true) }}:
+              - checkout: self
+                fetchDepth: 0   # full history: the ancestor check needs the other streams' commits
 
-              java -jar "${{ parameters.agentJarPath }}" -CustomBuild `
-                -SourceProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -SourceEnvName "Dev_Env_1" `
-                -TargetProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -TargetEnvName "Release Source" `
-                -SourceVersionType "Specific Commit" `
-                -TargetVersionType "Live Version" `
-                -CreatePackage True `
-                -PackageName "$packageName" `
-                -AdditionalInformation "$(commitHash)" `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]CustomBuild failed for Release Source (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            name: build
-            displayName: 'CustomBuild: Commit -> Release Source'
+              - pwsh: |
+                  $ErrorActionPreference = "Stop"
+                  $envName = "${{ target.env }}"
+                  $suffix = $envName -replace ' ', '-'
+                  $file = Join-Path "$(Agent.TempDirectory)" "activities-before-build.json"
 
-  # ------------------------------------------------------------------
-  - stage: UpgradeReleaseSource
-    displayName: 'Upgrade - Release Source'
-    dependsOn: BuildReleaseSource
-    condition: succeeded()
-    variables:
-      packageName: $[ stageDependencies.BuildReleaseSource.BuildReleaseSource.outputs['build.packageName'] ]
-    jobs:
-      - job: UpgradeReleaseSource
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              java -jar "${{ parameters.agentJarPath }}" -RunPackageAsAdHoc `
-                -ProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -EnvName "Release Source" `
-                -PackageName "$(packageName)" `
-                -ScriptType "Upgrade" `
-                -RunPackage True `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]Upgrade failed for Release Source (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            displayName: 'Upgrade: Release Source'
+                  java -jar "${{ parameters.agentJarPath }}" -GetActivities `
+                    -ProjectName "${{ parameters.dBmaestroProjectName }}" `
+                    -LimitResultNumber 1000 `
+                    -FilePath "$file" `
+                    -Server "$(DBMAESTRO_SERVER)" `
+                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
+                    Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
+                    exit 1
+                  }
 
-  # ------------------------------------------------------------------
-  - stage: UatEnv1PreApproval
-    displayName: 'UAT_Env_1 - Pre-Approval Gate'
-    dependsOn: UpgradeReleaseSource
-    condition: succeeded()
-    jobs:
-      - deployment: UatEnv1PreApprovalGate
-        displayName: 'Await UAT_Env_1 pre-approval'
-        environment: ${{ parameters.uatEnv1PreApprovalEnvironment }}
-        pool: ${{ parameters.runnerPool }}
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - pwsh: Write-Host "UAT_Env_1 pre-approval granted - proceeding to build package."
-                  displayName: 'Gate passed'
+                  # Successful deployments to this environment, newest first. GetEnvPackages can't
+                  # be used: it doesn't list packages run with -RunPackageAsAdHoc. The activity
+                  # log does, as VersionName "AdHoc_<package>_Upgrade_<timestamp>".
+                  $deployed = @((Get-Content -Raw $file | ConvertFrom-Json) |
+                    ForEach-Object { $_ } |
+                    Where-Object { $_.EnvironmentName -eq $envName -and $_.Status -eq "Success" -and
+                                   -not [string]::IsNullOrWhiteSpace($_.VersionName) } |
+                    Sort-Object { [datetime]$_.Date } -Descending)
+                  $newest = if ($deployed.Count -gt 0) { $deployed[0].VersionName } else { "(none)" }
+                  Write-Host "Newest package deployed to ${envName}: $newest"
+                  # Recorded so the Upgrade stage can confirm nothing else was deployed in between.
+                  Write-Host "##vso[task.setvariable variable=lastDeployed;isOutput=true]$newest"
 
-  # ------------------------------------------------------------------
-  - stage: BuildUatEnv1
-    displayName: 'UAT_Env_1 - Build Package'
-    dependsOn:
-      - UatEnv1PreApproval
-      - Init   # needed so stageDependencies.Init... resolves below - execution order is unaffected, it already runs first
-    condition: succeeded()
-    variables:
-      commitHash: $[ stageDependencies.Init.Init.outputs['resolve.commitHash'] ]
-    jobs:
-      - job: BuildUatEnv1
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              $packageName = "$(commitHash)-UAT_Env_1"
-              Write-Host "Package name resolved: $packageName"
-              Write-Host "##vso[task.setvariable variable=packageName;isOutput=true]$packageName"
+                  # Package "<hash>-<env>", deployed as "AdHoc_<hash>-<env>_Upgrade_<timestamp>".
+                  $pattern = "(?<![0-9a-f])([0-9a-f]{7})-" + [regex]::Escape($suffix) + "(?:_|$)"
+                  $ours = $deployed | Where-Object { $_.VersionName -match $pattern } | Select-Object -First 1
+                  if (-not $ours) {
+                    Write-Host "##vso[task.logissue type=warning]No package built by this workflow has been deployed to $envName yet - merge-forward check skipped."
+                    exit 0
+                  }
+                  $null = $ours.VersionName -match $pattern
+                  $lastHash = $Matches[1]
 
-              java -jar "${{ parameters.agentJarPath }}" -CustomBuild `
-                -SourceProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -SourceEnvName "Dev_Env_1" `
-                -TargetProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -TargetEnvName "UAT_Env_1" `
-                -SourceVersionType "Specific Commit" `
-                -TargetVersionType "Live Version" `
-                -CreatePackage True `
-                -PackageName "$packageName" `
-                -AdditionalInformation "$(commitHash)" `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]CustomBuild failed for UAT_Env_1 (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            name: build
-            displayName: 'CustomBuild: Commit -> UAT_Env_1'
+                  $fullHash = git rev-parse --verify --quiet "$lastHash^{commit}"
+                  if ($LASTEXITCODE -ne 0 -or -not $fullHash) {
+                    Write-Host "##vso[task.logissue type=error]$envName last received commit $lastHash ($($ours.VersionName)), which is not in this repository's fetched history. Merge the branch that deployed it into this branch first."
+                    exit 1
+                  }
+                  git merge-base --is-ancestor $fullHash HEAD
+                  if ($LASTEXITCODE -ne 0) {
+                    $branches = (git branch -r --contains $fullHash | ForEach-Object { $_.Trim() }) -join ', '
+                    Write-Host "##vso[task.logissue type=error]Merge forward first: $envName last received commit $lastHash ($($ours.VersionName)), which this commit does not contain. Merge it (branches containing it: $branches) into this branch, retest in QA, then run again. Deploying now would remove those changes from $envName."
+                    exit 1
+                  }
+                  Write-Host "Merge-forward check passed: HEAD contains $lastHash, the last commit deployed to $envName."
+                name: mergeForward
+                displayName: 'Merge-forward check: ${{ target.env }}'
+            - ${{ else }}:
+              - checkout: none
 
-  # ------------------------------------------------------------------
-  - stage: UpgradeUatEnv1
-    displayName: 'Upgrade - UAT_Env_1'
-    dependsOn: BuildUatEnv1
-    condition: succeeded()
-    variables:
-      packageName: $[ stageDependencies.BuildUatEnv1.BuildUatEnv1.outputs['build.packageName'] ]
-    jobs:
-      - job: UpgradeUatEnv1
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              java -jar "${{ parameters.agentJarPath }}" -RunPackageAsAdHoc `
-                -ProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -EnvName "UAT_Env_1" `
-                -PackageName "$(packageName)" `
-                -ScriptType "Upgrade" `
-                -RunPackage True `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]Upgrade failed for UAT_Env_1 (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            displayName: 'Upgrade: UAT_Env_1'
+            - pwsh: |
+                $ErrorActionPreference = "Stop"
+                $packageName = "$(commitHash)-" + ("${{ target.env }}" -replace ' ', '-')
+                Write-Host "Package name resolved: $packageName"
+                Write-Host "##vso[task.setvariable variable=packageName;isOutput=true]$packageName"
 
-  # ------------------------------------------------------------------
-  - stage: PreProdEnv1PreApproval
-    displayName: 'Pre_Prod_Env_1 - Pre-Approval Gate'
-    dependsOn: UpgradeUatEnv1
-    condition: succeeded()
-    jobs:
-      - deployment: PreProdEnv1PreApprovalGate
-        displayName: 'Await Pre_Prod_Env_1 pre-approval'
-        environment: ${{ parameters.preProdEnv1PreApprovalEnvironment }}
-        pool: ${{ parameters.runnerPool }}
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - pwsh: Write-Host "Pre_Prod_Env_1 pre-approval granted - proceeding to build package."
-                  displayName: 'Gate passed'
+                $branchArgs = @()
+                if ("${{ parameters.sourceBranchName }}") {
+                  $branchArgs = @("-SourceBranchName", "${{ parameters.sourceBranchName }}")
+                }
 
-  # ------------------------------------------------------------------
-  - stage: BuildPreProdEnv1
-    displayName: 'Pre_Prod_Env_1 - Build Package'
-    dependsOn:
-      - PreProdEnv1PreApproval
-      - Init   # needed so stageDependencies.Init... resolves below - execution order is unaffected, it already runs first
-    condition: succeeded()
-    variables:
-      commitHash: $[ stageDependencies.Init.Init.outputs['resolve.commitHash'] ]
-    jobs:
-      - job: BuildPreProdEnv1
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              $packageName = "$(commitHash)-Pre_Prod_Env_1"
-              Write-Host "Package name resolved: $packageName"
-              Write-Host "##vso[task.setvariable variable=packageName;isOutput=true]$packageName"
+                # Output is captured to tell "package created" from "no differences": in the
+                # latter case CustomBuild exits 0 without creating a package.
+                java -jar "${{ parameters.agentJarPath }}" -CustomBuild `
+                  -SourceProjectName "${{ parameters.dBmaestroProjectName }}" `
+                  -SourceEnvName "${{ parameters.sourceEnvName }}" `
+                  @branchArgs `
+                  -TargetProjectName "${{ parameters.dBmaestroProjectName }}" `
+                  -TargetEnvName "${{ target.env }}" `
+                  -SourceVersionType "Specific Commit" `
+                  -TargetVersionType "Live Version" `
+                  -CreatePackage True `
+                  -PackageName "$packageName" `
+                  -AdditionalInformation "$(commitHash)" `
+                  -Server "$(DBMAESTRO_SERVER)" `
+                  -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)" 2>&1 |
+                  ForEach-Object { "$_" } | Tee-Object -Variable cliOut
+                $exitCode = $LASTEXITCODE
+                if ($exitCode -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]CustomBuild failed for ${{ target.env }} (exit code $exitCode)."
+                  exit $exitCode
+                }
+                $created = [bool]($cliOut | Select-String -SimpleMatch "Package $packageName created successfully")
+                if (-not $created) {
+                  Write-Host "##vso[task.logissue type=warning]No package created: ${{ target.env }} already matches commit $(commitHash). The upgrade will have nothing to deploy."
+                }
+                Write-Host "##vso[task.setvariable variable=packageCreated;isOutput=true]$($created.ToString().ToLower())"
+              name: build
+              displayName: 'CustomBuild: Commit -> ${{ target.env }}'
 
-              java -jar "${{ parameters.agentJarPath }}" -CustomBuild `
-                -SourceProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -SourceEnvName "Dev_Env_1" `
-                -TargetProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -TargetEnvName "Pre_Prod_Env_1" `
-                -SourceVersionType "Specific Commit" `
-                -TargetVersionType "Live Version" `
-                -CreatePackage True `
-                -PackageName "$packageName" `
-                -AdditionalInformation "$(commitHash)" `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]CustomBuild failed for Pre_Prod_Env_1 (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            name: build
-            displayName: 'CustomBuild: Commit -> Pre_Prod_Env_1'
+    # ----------------------------------------------------------------
+    - ${{ if target.reviewPackageEnvironment }}:
+      - stage: ${{ target.stage }}ReviewPackageApproval
+        displayName: '${{ target.env }} - Review Package Gate'
+        dependsOn: Build${{ target.stage }}
+        condition: succeeded()
+        jobs:
+          - deployment: ${{ target.stage }}ReviewPackageGate
+            displayName: 'Await ${{ target.env }} package review'
+            environment: ${{ target.reviewPackageEnvironment }}
+            pool: ${{ parameters.runnerPool }}
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - pwsh: Write-Host "${{ target.env }} package reviewed and approved - triggering upgrade."
+                      displayName: 'Gate passed'
 
-  # ------------------------------------------------------------------
-  - stage: UpgradePreProdEnv1
-    displayName: 'Upgrade - Pre_Prod_Env_1'
-    dependsOn: BuildPreProdEnv1
-    condition: succeeded()
-    variables:
-      packageName: $[ stageDependencies.BuildPreProdEnv1.BuildPreProdEnv1.outputs['build.packageName'] ]
-    jobs:
-      - job: UpgradePreProdEnv1
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              java -jar "${{ parameters.agentJarPath }}" -RunPackageAsAdHoc `
-                -ProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -EnvName "Pre_Prod_Env_1" `
-                -PackageName "$(packageName)" `
-                -ScriptType "Upgrade" `
-                -RunPackage True `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]Upgrade failed for Pre_Prod_Env_1 (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            displayName: 'Upgrade: Pre_Prod_Env_1'
+    # ----------------------------------------------------------------
+    - stage: Upgrade${{ target.stage }}
+      displayName: 'Upgrade - ${{ target.env }}'
+      dependsOn:
+        - ${{ if target.reviewPackageEnvironment }}:
+          - ${{ target.stage }}ReviewPackageApproval
+        - Build${{ target.stage }}   # needed so stageDependencies.Build... resolves below
+      condition: succeeded()
+      variables:
+        packageName: $[ stageDependencies.Build${{ target.stage }}.Build${{ target.stage }}.outputs['build.packageName'] ]
+        packageCreated: $[ stageDependencies.Build${{ target.stage }}.Build${{ target.stage }}.outputs['build.packageCreated'] ]
+        ${{ if eq(target.mergeForwardCheck, true) }}:
+          lastDeployed: $[ stageDependencies.Build${{ target.stage }}.Build${{ target.stage }}.outputs['mergeForward.lastDeployed'] ]
+      jobs:
+        - job: Upgrade${{ target.stage }}
+          pool: ${{ parameters.runnerPool }}
+          steps:
+            - checkout: none
 
-  # ------------------------------------------------------------------
-  - stage: ProdEnv1PreApproval
-    displayName: 'Prod_Env_1 - Pre-Approval Gate'
-    dependsOn: UpgradePreProdEnv1
-    condition: succeeded()
-    jobs:
-      - deployment: ProdEnv1PreApprovalGate
-        displayName: 'Await Prod_Env_1 pre-approval'
-        environment: ${{ parameters.prodEnv1PreApprovalEnvironment }}
-        pool: ${{ parameters.runnerPool }}
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - pwsh: Write-Host "Prod_Env_1 pre-approval granted - proceeding to build package."
-                  displayName: 'Gate passed'
+            - ${{ if eq(target.mergeForwardCheck, true) }}:
+              - pwsh: |
+                  $ErrorActionPreference = "Stop"
+                  $envName = "${{ target.env }}"
+                  $file = Join-Path "$(Agent.TempDirectory)" "activities-before-upgrade.json"
 
-  # ------------------------------------------------------------------
-  - stage: BuildProdEnv1
-    displayName: 'Prod_Env_1 - Build Package'
-    dependsOn:
-      - ProdEnv1PreApproval
-      - Init   # needed so stageDependencies.Init... resolves below - execution order is unaffected, it already runs first
-    condition: succeeded()
-    variables:
-      commitHash: $[ stageDependencies.Init.Init.outputs['resolve.commitHash'] ]
-    jobs:
-      - job: BuildProdEnv1
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              $packageName = "$(commitHash)-Prod_Env_1"
-              Write-Host "Package name resolved: $packageName"
-              Write-Host "##vso[task.setvariable variable=packageName;isOutput=true]$packageName"
+                  java -jar "${{ parameters.agentJarPath }}" -GetActivities `
+                    -ProjectName "${{ parameters.dBmaestroProjectName }}" `
+                    -LimitResultNumber 1000 `
+                    -FilePath "$file" `
+                    -Server "$(DBMAESTRO_SERVER)" `
+                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
+                    Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
+                    exit 1
+                  }
+                  # Same filter as the merge-forward check in the Build stage.
+                  $deployed = @((Get-Content -Raw $file | ConvertFrom-Json) |
+                    ForEach-Object { $_ } |
+                    Where-Object { $_.EnvironmentName -eq $envName -and $_.Status -eq "Success" -and
+                                   -not [string]::IsNullOrWhiteSpace($_.VersionName) } |
+                    Sort-Object { [datetime]$_.Date } -Descending)
+                  $newest = if ($deployed.Count -gt 0) { $deployed[0].VersionName } else { "(none)" }
+                  if ($newest -ne $env:LASTDEPLOYED) {
+                    Write-Host "##vso[task.logissue type=error]$envName received '$newest' after this run built $env:PACKAGENAME (newest was '$env:LASTDEPLOYED' at build time). The package no longer matches the live schema - run the pipeline again."
+                    exit 1
+                  }
+                  Write-Host "$envName unchanged since the build (newest package: $newest)."
+                displayName: 'Confirm ${{ target.env }} unchanged since build'
 
-              java -jar "${{ parameters.agentJarPath }}" -CustomBuild `
-                -SourceProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -SourceEnvName "Dev_Env_1" `
-                -TargetProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -TargetEnvName "Prod_Env_1" `
-                -SourceVersionType "Specific Commit" `
-                -TargetVersionType "Live Version" `
-                -CreatePackage True `
-                -PackageName "$packageName" `
-                -AdditionalInformation "$(commitHash)" `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]CustomBuild failed for Prod_Env_1 (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            name: build
-            displayName: 'CustomBuild: Commit -> Prod_Env_1'
-
-  # ------------------------------------------------------------------
-  - stage: ProdEnv1ReviewPackageApproval
-    displayName: 'Prod_Env_1 - Review Package Gate'
-    dependsOn: BuildProdEnv1
-    condition: succeeded()
-    jobs:
-      - deployment: ProdEnv1ReviewPackageGate
-        displayName: 'Await Prod_Env_1 package review'
-        environment: ${{ parameters.prodEnv1ReviewPackageEnvironment }}
-        pool: ${{ parameters.runnerPool }}
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - pwsh: Write-Host "Prod_Env_1 package reviewed and approved - triggering upgrade."
-                  displayName: 'Gate passed'
-
-  # ------------------------------------------------------------------
-  - stage: UpgradeProdEnv1
-    displayName: 'Upgrade - Prod_Env_1 (Finalize)'
-    dependsOn:
-      - ProdEnv1ReviewPackageApproval
-      - BuildProdEnv1   # needed so stageDependencies.BuildProdEnv1... resolves below - execution order is unaffected, it already runs first
-    condition: succeeded()
-    variables:
-      packageName: $[ stageDependencies.BuildProdEnv1.BuildProdEnv1.outputs['build.packageName'] ]
-    jobs:
-      - job: UpgradeProdEnv1
-        pool: ${{ parameters.runnerPool }}
-        steps:
-          - pwsh: |
-              $ErrorActionPreference = "Stop"
-              java -jar "${{ parameters.agentJarPath }}" -RunPackageAsAdHoc `
-                -ProjectName "${{ parameters.dBmaestroProjectName }}" `
-                -EnvName "Prod_Env_1" `
-                -PackageName "$(packageName)" `
-                -ScriptType "Upgrade" `
-                -RunPackage True `
-                -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
-              if ($LASTEXITCODE -ne 0) {
-                Write-Host "##vso[task.logissue type=error]Upgrade failed for Prod_Env_1 (exit code $LASTEXITCODE)."
-                exit $LASTEXITCODE
-              }
-            displayName: 'Upgrade: Prod_Env_1 (Finalize)'
+            - pwsh: |
+                $ErrorActionPreference = "Stop"
+                if ($env:PACKAGECREATED -ne "true") {
+                  Write-Host "Nothing to deploy: the build found no differences between commit and ${{ target.env }}."
+                  exit 0
+                }
+                java -jar "${{ parameters.agentJarPath }}" -RunPackageAsAdHoc `
+                  -ProjectName "${{ parameters.dBmaestroProjectName }}" `
+                  -EnvName "${{ target.env }}" `
+                  -PackageName "$(packageName)" `
+                  -ScriptType "Upgrade" `
+                  -RunPackage True `
+                  -Server "$(DBMAESTRO_SERVER)" `
+                  -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "##vso[task.logissue type=error]Upgrade failed for ${{ target.env }} (exit code $LASTEXITCODE)."
+                  exit $LASTEXITCODE
+                }
+              displayName: 'Upgrade: ${{ target.env }}'

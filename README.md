@@ -22,7 +22,7 @@ There's a second, separate workflow for **ad-hoc** packages: unlike the flow abo
 | Azure DevOps organization | `dbmsc` |
 | Azure DevOps project (where the two pipelines live) | `Example` |
 | DBmaestro project name (`dBmaestroProjectName` orchestrator parameter — DBmaestro's own internal project concept, unrelated to the ADO project above) | `Example-ADO` |
-| DBmaestro source environment the state-based workflow builds every package from | `Dev_Env_1` — hardcoded in `azure-devops/templates/state-based-workflow.template.yml`, not a parameter |
+| DBmaestro source environment the state-based workflow builds every package from | `Dev_Env_1` — the `sourceEnvName` template parameter's default; override it in the wrapper (see `state-based-workflow.md` section 2) |
 | Self-hosted agent pool | `dbmaestro-windows` |
 | GitHub org hosting `example-ado-pipelines` and `example-ado-source-control` (**your own** org — this guide's example deployment happens to use `DBMaestroDev`, but yours won't) | *your GitHub org* |
 | Failure-notification distribution list | `devops@dbmaestro.com` |
@@ -92,7 +92,7 @@ Only `ad-hoc-workflow.yml` is ever queued programmatically (by the DBmaestro DOP
 4. Create. Then open the environment → "⋮" → **Approvals and checks** → Add check → **Approvals**.
 5. Add the approver(s) for that gate and save.
 
-> **Renaming these environments** doesn't require touching either template: `state-based-workflow.yml` has `releaseSourcePreApprovalEnvironment`, `uatEnv1PreApprovalEnvironment`, `preProdEnv1PreApprovalEnvironment`, `prodEnv1PreApprovalEnvironment`, and `prodEnv1ReviewPackageEnvironment`; `ad-hoc-workflow.yml` has just the four `*PreApprovalEnvironment` parameters. All are template parameters (each defaulting to the names above) — just override them in the wrapper YAML's `extends: parameters:` block to whatever names you created your environments with.
+> **Renaming these environments** doesn't require touching either template: `state-based-workflow.yml` takes them from its `targets` parameter (each entry's `preApprovalEnvironment`/`reviewPackageEnvironment`); `ad-hoc-workflow.yml` has the four `*PreApprovalEnvironment` parameters. All default to the names above — override them in the wrapper YAML's `extends: parameters:` block to whatever names you created your environments with.
 >
 > **Adding more gates** (e.g. an additional environment ahead of Prod_Env_1) is different — the number and sequence of stages is hardcoded in `azure-devops/templates/state-based-workflow.template.yml`/`ad-hoc-workflow.template.yml`, not driven by parameters. That requires actually editing the template: add a new stage modeled on the existing pre-approval/build/upgrade pattern, wire its `dependsOn` into the chain, and add a corresponding environment parameter for its name. Since the template is shared by every DBmaestro project's source-control repo, this change affects all of them at once.
 
