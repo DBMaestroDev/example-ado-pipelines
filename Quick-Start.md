@@ -47,7 +47,9 @@ Or download the MSI from https://aka.ms/PSWindows. Restart the Azure Pipelines a
 Set these as Variables directly on both the `state-based-workflow.yml` and `ad-hoc-workflow.yml` pipelines (or once in a shared Variable Group — Pipelines → Library → Variable groups — linked to both) — their inline `java -jar` calls reference these variables directly, with no downstream pipeline in between:
 
 - [ ] `DBMAESTRO_SERVER` — your DBmaestro server address, format `host:port` (e.g. `dop.dbmaestro.local:8017`), not a URL.
-- [ ] `DBMAESTRO_ACCESS_TOKEN_FILE_PATH` — path to the file containing the access token.
+- [ ] Authentication, one of:
+  - DOP 26.4 OIDC automation user: `DBMAESTRO_CLIENT_ID` (the client ID bound to the automation user in DOP) and `DBMAESTRO_CLIENT_SECRET` (the identity provider app's client secret — tick **Keep this value secret**).
+  - Access token file: `DBMAESTRO_ACCESS_TOKEN_FILE_PATH` — the folder on the agent that holds `agentcli.props` (used only when `DBMAESTRO_CLIENT_ID` is not set).
 
 ## 6. Create the five approval-gate environments
 

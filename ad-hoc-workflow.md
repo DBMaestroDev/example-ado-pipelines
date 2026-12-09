@@ -89,7 +89,7 @@ java -jar "<agentJarPath>" -Upgrade `
   -EnvName "<Environment Name>" `
   -PackageName "<packageName>" `
   -Server "$(DBMAESTRO_SERVER)" `
-  -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+  @dbmAuth   # -AuthType Automation -ClientId <id>, or -AccessTokenFilePath <folder> (README section 2)
 ```
 
 with `-EnvName` set to `"Release Source"`, `"UAT_Env_1"`, `"Pre_Prod_Env_1"`, or `"Prod_Env_1"` for the respective stage. It runs on the runner directly and waits for it to finish, so a non-zero exit code fails that stage immediately — no separate pipeline is queued, and there's nothing to poll for. Since that stage is also the last stage in its leg, a failed upgrade is the run's own signal that something went wrong — there's no separate post-approval gate to also reject.

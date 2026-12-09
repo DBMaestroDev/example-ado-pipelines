@@ -1,5 +1,5 @@
 # Reusable "state-based release" pipeline template.
-# Version: 2.1.0
+# Version: 2.2.0
 #
 # Builds via DBmaestro's *state-based* CustomBuild mode, which diffs the source commit
 # against each target environment's CURRENT LIVE STATE, so every environment
@@ -42,6 +42,14 @@
 # any environment of the project whose schema is connected to the repository
 # (in a Sandbox project, e.g. the Release Source env). sourceBranchName, when
 # set, is passed as -SourceBranchName.
+#
+# Authentication (every CLI call): when the pipeline variable DBMAESTRO_CLIENT_ID
+# is set, the CLI logs in as a DOP 26.4 OIDC automation user
+# (-AuthType Automation -ClientId $DBMAESTRO_CLIENT_ID); the client secret comes
+# from the SECRET variable DBMAESTRO_CLIENT_SECRET, mapped into the step's
+# environment as DOP_AUTOMATION_CLIENT_SECRET, so it is never on a command line.
+# Without DBMAESTRO_CLIENT_ID the calls use -AccessTokenFilePath
+# $(DBMAESTRO_ACCESS_TOKEN_FILE_PATH) as before.
 #
 # NOTE - Windows agents:
 # All steps use the `pwsh:` task (PowerShell 7+) rather than `bash:` - Windows
@@ -158,6 +166,7 @@ stages:
 
               - pwsh: |
                   $ErrorActionPreference = "Stop"
+                  $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
                   $envName = "${{ target.env }}"
                   $suffix = $envName -replace ' ', '-'
                   $file = Join-Path "$(Agent.TempDirectory)" "activities-before-build.json"
@@ -167,7 +176,7 @@ stages:
                     -LimitResultNumber 1000 `
                     -FilePath "$file" `
                     -Server "$(DBMAESTRO_SERVER)" `
-                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                    @dbmAuth
                   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
                     Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
                     exit 1
@@ -208,6 +217,8 @@ stages:
                     exit 1
                   }
                   Write-Host "Merge-forward check passed: HEAD contains $lastHash, the last commit deployed to $envName."
+                env:
+                  DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
                 name: mergeForward
                 displayName: 'Merge-forward check: ${{ target.env }}'
             - ${{ else }}:
@@ -216,6 +227,7 @@ stages:
             - ${{ if target.sourceEnv }}:
               - pwsh: |
                   $ErrorActionPreference = "Stop"
+                  $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
                   $srcName = "${{ target.sourceEnv }}"
                   if ([string]::IsNullOrWhiteSpace($env:SOURCESTATE)) {
                     Write-Host "##vso[task.logissue type=warning]$srcName is not an earlier target of this pipeline, so this run has no recorded state for it - source check skipped."
@@ -227,7 +239,7 @@ stages:
                     -LimitResultNumber 1000 `
                     -FilePath "$file" `
                     -Server "$(DBMAESTRO_SERVER)" `
-                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                    @dbmAuth
                   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
                     Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
                     exit 1
@@ -244,10 +256,13 @@ stages:
                     exit 1
                   }
                   Write-Host "$srcName unchanged since this run upgraded it (newest package: $newest)."
+                env:
+                  DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
                 displayName: 'Confirm ${{ target.sourceEnv }} unchanged since its upgrade'
 
             - pwsh: |
                 $ErrorActionPreference = "Stop"
+                $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
                 $packageName = "$(commitHash)-" + ("${{ target.env }}" -replace ' ', '-')
                 Write-Host "Package name resolved: $packageName"
                 Write-Host "##vso[task.setvariable variable=packageName;isOutput=true]$packageName"
@@ -278,7 +293,7 @@ stages:
                   -PackageName "$packageName" `
                   -AdditionalInformation "$(commitHash)" `
                   -Server "$(DBMAESTRO_SERVER)" `
-                  -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)" 2>&1 |
+                  @dbmAuth 2>&1 |
                   ForEach-Object { "$_" } | Tee-Object -Variable cliOut
                 $exitCode = $LASTEXITCODE
                 if ($exitCode -ne 0) {
@@ -290,6 +305,8 @@ stages:
                   Write-Host "##vso[task.logissue type=warning]No package created: ${{ target.env }} already matches $sourceLabel. The upgrade will have nothing to deploy."
                 }
                 Write-Host "##vso[task.setvariable variable=packageCreated;isOutput=true]$($created.ToString().ToLower())"
+              env:
+                DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
               name: build
               ${{ if target.sourceEnv }}:
                 displayName: 'CustomBuild: ${{ target.sourceEnv }} (live) -> ${{ target.env }}'
@@ -336,6 +353,7 @@ stages:
             - ${{ if eq(target.mergeForwardCheck, true) }}:
               - pwsh: |
                   $ErrorActionPreference = "Stop"
+                  $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
                   $envName = "${{ target.env }}"
                   $file = Join-Path "$(Agent.TempDirectory)" "activities-before-upgrade.json"
 
@@ -344,7 +362,7 @@ stages:
                     -LimitResultNumber 1000 `
                     -FilePath "$file" `
                     -Server "$(DBMAESTRO_SERVER)" `
-                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                    @dbmAuth
                   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
                     Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
                     exit 1
@@ -361,10 +379,13 @@ stages:
                     exit 1
                   }
                   Write-Host "$envName unchanged since the build (newest package: $newest)."
+                env:
+                  DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
                 displayName: 'Confirm ${{ target.env }} unchanged since build'
 
             - pwsh: |
                 $ErrorActionPreference = "Stop"
+                $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
                 if ($env:PACKAGECREATED -ne "true") {
                   Write-Host "Nothing to deploy: the build found no differences between the source and ${{ target.env }}."
                   exit 0
@@ -376,17 +397,20 @@ stages:
                   -ScriptType "Upgrade" `
                   -RunPackage True `
                   -Server "$(DBMAESTRO_SERVER)" `
-                  -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                  @dbmAuth
                 if ($LASTEXITCODE -ne 0) {
                   Write-Host "##vso[task.logissue type=error]Upgrade failed for ${{ target.env }} (exit code $LASTEXITCODE)."
                   exit $LASTEXITCODE
                 }
+              env:
+                DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
               displayName: 'Upgrade: ${{ target.env }}'
 
             # Record what this environment holds now, for a later target that promotes from it.
             - ${{ if containsValue(parameters.targets.*.sourceEnv, target.env) }}:
               - pwsh: |
                   $ErrorActionPreference = "Stop"
+                  $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
                   $envName = "${{ target.env }}"
                   $file = Join-Path "$(Agent.TempDirectory)" "activities-after-upgrade.json"
                   java -jar "${{ parameters.agentJarPath }}" -GetActivities `
@@ -394,7 +418,7 @@ stages:
                     -LimitResultNumber 1000 `
                     -FilePath "$file" `
                     -Server "$(DBMAESTRO_SERVER)" `
-                    -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                    @dbmAuth
                   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $file)) {
                     Write-Host "##vso[task.logissue type=error]GetActivities failed for ${{ parameters.dBmaestroProjectName }} (exit code $LASTEXITCODE)."
                     exit 1
@@ -407,5 +431,7 @@ stages:
                   $newest = if ($deployed.Count -gt 0) { $deployed[0].VersionName } else { "(none)" }
                   Write-Host "$envName now holds: $newest"
                   Write-Host "##vso[task.setvariable variable=envState;isOutput=true]$newest"
+                env:
+                  DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
                 name: envState
                 displayName: 'Record ${{ target.env }} state for promotion'

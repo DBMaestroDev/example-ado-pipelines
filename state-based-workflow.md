@@ -45,7 +45,7 @@ extends:
 
 Every additional DBmaestro project's own source-control repo needs an equally thin copy of this wrapper (same shape, its own `dBmaestroProjectName`/`runnerPool` values) — not a copy of the whole template.
 
-### Template parameters (2.0.0)
+### Template parameters (2.2.0)
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -54,7 +54,7 @@ Every additional DBmaestro project's own source-control repo needs an equally th
 | `agentJarPath` | DOP Server agent path | `DBmaestroAgent.jar` on the agent. |
 | `sourceEnvName` | `Dev_Env_1` | `-SourceEnvName` of every CustomBuild. With `-SourceVersionType "Specific Commit"` this only selects the Git repository the commit is read from, so it can be any environment whose schema is connected to the repository (it doesn't have to be a Dev environment). |
 | `sourceBranchName` | empty | `-SourceBranchName` of every CustomBuild; not passed when empty. Set it to the branch the pipeline triggers on when the source environment isn't tied to that branch (Sandbox projects, several streams). |
-| `targets` | Release Source, UAT_Env_1, Pre_Prod_Env_1, Prod_Env_1 | Target environments in promotion order. Each entry: `env` (DBmaestro env name), `stage` (stage id prefix, letters/digits/_), `preApprovalEnvironment` (ADO Environment), optional `reviewPackageEnvironment` (extra gate between build and upgrade), optional `mergeForwardCheck: true` (section 6). |
+| `targets` | Release Source, UAT_Env_1, Pre_Prod_Env_1, Prod_Env_1 | Target environments in promotion order. Each entry: `env` (DBmaestro env name), `stage` (stage id prefix, letters/digits/_), `preApprovalEnvironment` (ADO Environment), optional `reviewPackageEnvironment` (extra gate between build and upgrade), optional `sourceEnv` (build from that earlier target's live schema instead of the commit, section 6), optional `mergeForwardCheck: true` (section 6). |
 
 The defaults reproduce the 1.x chain exactly, so a wrapper that passes only `dBmaestroProjectName`/`runnerPool` (like the one above) needs no change. 1.x's per-environment gate parameters (`releaseSourcePreApprovalEnvironment`, ...) are gone: gate names are part of each `targets` entry now.
 
@@ -81,6 +81,8 @@ Unlike the ad-hoc workflow's four independent legs, this chain is **strictly seq
 
 Every `Build*` job passes `-SourceEnvName "<sourceEnvName>"` (default `Dev_Env_1`) and, when set, `-SourceBranchName "<sourceBranchName>"`. With `-SourceVersionType "Specific Commit"` the source environment only tells DBmaestro which repository (and, without `-SourceBranchName`, which branch) holds the commit; the package is the difference between that commit and the **target's** live schema (`-TargetVersionType "Live Version"`).
 
+A target with `sourceEnv` is built differently: `-SourceEnvName "<sourceEnv>" -SourceVersionType "Live Version"`, so its package is the difference between the previous environment's live schema and the target's. The Build stage first runs **Confirm <sourceEnv> unchanged since its upgrade**, and the source environment's Upgrade stage ends with **Record <env> state for promotion** (only generated when a later target promotes from it).
+
 Because everything — build, gate, upgrade — runs inline as part of the one pipeline run, a failed build or upgrade step fails its own stage immediately (non-zero exit code), and every stage depending on it is skipped automatically. There's no separate queued pipeline whose pass/fail an approver needs to check by hand before approving the next gate (see `README.md` section 3a).
 
 ## 4. Test
@@ -105,6 +107,7 @@ For general setup issues (missing service connections, PowerShell/Java on the ag
 | The package doesn't contain the stream's changes, or a build reports "no differences" for a commit that has changes | `sourceBranchName` is empty or wrong. CustomBuild then looks for the commit on the source environment's own branch (in a Sandbox project, `rs`'s default branch), doesn't find it, and reports no differences with exit code 0. Set it to the branch the pipeline triggers on. |
 | `Merge forward first: <env> last received commit ...` | Section 6: another stream deployed to this shared environment after your branch diverged. Merge that branch into yours, retest in your QA, then run again. |
 | Warning `No package created: <env> already matches commit ...`, then the upgrade prints "Nothing to deploy" | Expected: the target's live schema already equals the commit (for example a re-run, or a merge that brought no database changes of its own). CustomBuild creates no package in that case, so the upgrade has nothing to run. |
+| `<sourceEnv> changed since this run upgraded it: it received '...'` | Live promotion (section 6): something was deployed to the source environment between this run's upgrade of it and the next target's build, so it no longer holds what this run tested. Run the pipeline again. |
 | `<env> received '...' after this run built ...` | Another pipeline upgraded this shared environment between this run's build and its upgrade. Run the pipeline again; the new build compares against the new live state. |
 | `stageDependencies.Init.Init.outputs['resolve.commitHash']` resolves empty, or a Build stage can't find the commit hash | Confirm the `Init` stage is listed in the failing Build stage's `dependsOn` (it must be, alongside the preceding pre-approval stage) — the `Init` job/step names (`Init`/`resolve`) must match exactly what the `stageDependencies` expression references. |
 | A later leg's Upgrade step runs against an unexpectedly old/wrong package | Each `Upgrade*` stage reads its package name from its own leg's Build stage output (`stageDependencies.Build<Env>.Build<Env>.outputs['build.packageName']`) — confirm the Build stage it depends on actually ran (and succeeded) in the same run, not a prior one. |
@@ -136,6 +139,8 @@ This is the setup for a project where several development streams share one DBma
 
 **Why `sourceEnvName: 'rs'` and `sourceBranchName`.** In a Sandbox project branches are not fixed to environments, so the template can't rely on a Dev environment's branch. `rs` provides the repository; `sourceBranchName` provides the stream branch; the commit hash selects the exact revision.
 
+**Live promotion.** Only the stream's QA environment is built from the repository. Every later target is built from the previous environment's live schema (`sourceEnv`): stg from qaNN, prod from stg, trn from prod. What goes to stg is exactly what was tested in QA, not a fresh comparison against Git. Before each live build the template checks that the source environment received no other deployment through DBmaestro since this run upgraded it (it reads the activity log at the end of the source's Upgrade stage and again before the build). Changes made directly in a database, outside DBmaestro, are not detected: live promotion carries them forward. This was accepted for `arch-db`; a commit-vs-live comparison of the QA environment before promotion could be added if needed.
+
 **Shared environments and `mergeForwardCheck`.** A state-based build makes the target match the commit. If `dev01` deployed a change to `stg` and `dev02` has never merged `dev01`, the `dev02` package for `stg` would silently remove that change. With `mergeForwardCheck: true` the template guards against this:
 
 1. **Before the build**, it reads the project's activity log (`-GetActivities`, last 1000 entries), takes the newest successful deployment to the target whose package is named `<hash>-<env>` (built by this workflow; recorded as `AdHoc_<hash>-<env>_Upgrade_<timestamp>`), and runs `git merge-base --is-ancestor <hash> HEAD`. If the commit isn't contained, the stage fails with "Merge forward first". The stream merges that branch into its own with an ordinary Git merge (no Source Control client step in a Sandbox project), retests in its QA, and runs again. If no package from this workflow has reached the target yet, the check is skipped with a warning.
@@ -150,10 +155,10 @@ This is the setup for a project where several development streams share one DBma
 **Per-pipeline setup.** Each of the three pipelines needs:
 
 - the YAML file on its own stream branch (ADO reads a CI-triggered pipeline's YAML from the branch that was pushed). The three files can live on all three branches; the `/*.yml` exclusion keeps edits to them from starting a run.
-- the pipeline variables `DBMAESTRO_SERVER` (for example `dop.dbmaestro.local:8017`) and `DBMAESTRO_ACCESS_TOKEN_FILE_PATH` (the folder on the agent that holds `agentcli.props`). The template reads both but doesn't define them.
+- the pipeline variable `DBMAESTRO_SERVER` (for example `dop.dbmaestro.local:8017`) and the authentication variables: `DBMAESTRO_CLIENT_ID` plus the secret `DBMAESTRO_CLIENT_SECRET` for a DOP 26.4 OIDC automation user, or `DBMAESTRO_ACCESS_TOKEN_FILE_PATH` for a token file (README section 2). The template reads them but doesn't define them.
 - permission to use the seven ADO environments, the agent pool and the GitHub service connection.
 
-**Token file.** Create `agentcli.props` on the agent machine with `java -jar DBmaestroAgent.jar -Login -Server <server> -AuthType DBmaestroAccount -UserName <user> -Password <password> -AccessTokenFilePath <folder>`. Other commands given credentials and `-AccessTokenFilePath` don't write it. A token file written for an older DOP installation can stop working after an upgrade ("Decrypt failed: Decrypted value is not a valid JWT"); run `-Login` again.
+**Token file** (only without an automation user). Create `agentcli.props` on the agent machine with `java -jar DBmaestroAgent.jar -Login -Server <server> -AuthType DBmaestroAccount -UserName <user> -Password <password> -AccessTokenFilePath <folder>`. Other commands given credentials and `-AccessTokenFilePath` don't write it. A token file written for an older DOP installation can stop working after an upgrade ("Decrypt failed: Decrypted value is not a valid JWT"); run `-Login` again.
 
 **A merge forward that changes no files doesn't start a run.** ADO's path filter needs at least one changed file outside `/*.yml`. When the merged branch brings nothing new (for example the same change was already made on both branches), run the pipeline manually.
 

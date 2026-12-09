@@ -1,5 +1,5 @@
 # Reusable "ad-hoc release" pipeline template.
-# Version: 1.0.0
+# Version: 1.1.0
 #
 # Why this exists: ADO pipeline definitions must be registered from a file
 # in the calling repo, so each source-control repo keeps a thin wrapper
@@ -17,6 +17,14 @@
 # NOTE - Windows agents:
 # All steps use `pwsh:` (PowerShell 7+) rather than `bash:` - Windows agents
 # don't have bash on PATH by default.
+#
+# Authentication (every CLI call): when the pipeline variable DBMAESTRO_CLIENT_ID
+# is set, the CLI logs in as a DOP 26.4 OIDC automation user
+# (-AuthType Automation -ClientId $DBMAESTRO_CLIENT_ID); the client secret comes
+# from the SECRET variable DBMAESTRO_CLIENT_SECRET, mapped into the step's
+# environment as DOP_AUTOMATION_CLIENT_SECRET, so it is never on a command line.
+# Without DBMAESTRO_CLIENT_ID the calls use -AccessTokenFilePath
+# $(DBMAESTRO_ACCESS_TOKEN_FILE_PATH) as before.
 
 parameters:
   - name: packageName
@@ -73,16 +81,19 @@ stages:
         steps:
           - pwsh: |
               $ErrorActionPreference = "Stop"
+              $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
               java -jar "${{ parameters.agentJarPath }}" -Upgrade `
                 -ProjectName "${{ parameters.dBmaestroProjectName }}" `
                 -EnvName "Release Source" `
                 -PackageName "${{ parameters.packageName }}" `
                 -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                @dbmAuth
               if ($LASTEXITCODE -ne 0) {
                 Write-Host "##vso[task.logissue type=error]Upgrade failed for Release Source (exit code $LASTEXITCODE)."
                 exit $LASTEXITCODE
               }
+            env:
+              DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
             displayName: 'Upgrade: Release Source'
 
   # ------------------------------------------------------------------
@@ -125,16 +136,19 @@ stages:
         steps:
           - pwsh: |
               $ErrorActionPreference = "Stop"
+              $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
               java -jar "${{ parameters.agentJarPath }}" -Upgrade `
                 -ProjectName "${{ parameters.dBmaestroProjectName }}" `
                 -EnvName "UAT_Env_1" `
                 -PackageName "${{ parameters.packageName }}" `
                 -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                @dbmAuth
               if ($LASTEXITCODE -ne 0) {
                 Write-Host "##vso[task.logissue type=error]Upgrade failed for UAT_Env_1 (exit code $LASTEXITCODE)."
                 exit $LASTEXITCODE
               }
+            env:
+              DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
             displayName: 'Upgrade: UAT_Env_1'
 
   # ------------------------------------------------------------------
@@ -167,16 +181,19 @@ stages:
         steps:
           - pwsh: |
               $ErrorActionPreference = "Stop"
+              $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
               java -jar "${{ parameters.agentJarPath }}" -Upgrade `
                 -ProjectName "${{ parameters.dBmaestroProjectName }}" `
                 -EnvName "Pre_Prod_Env_1" `
                 -PackageName "${{ parameters.packageName }}" `
                 -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                @dbmAuth
               if ($LASTEXITCODE -ne 0) {
                 Write-Host "##vso[task.logissue type=error]Upgrade failed for Pre_Prod_Env_1 (exit code $LASTEXITCODE)."
                 exit $LASTEXITCODE
               }
+            env:
+              DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
             displayName: 'Upgrade: Pre_Prod_Env_1'
 
   # ------------------------------------------------------------------
@@ -209,14 +226,17 @@ stages:
         steps:
           - pwsh: |
               $ErrorActionPreference = "Stop"
+              $dbmAuth = if ($env:DBMAESTRO_CLIENT_ID) { @("-AuthType", "Automation", "-ClientId", $env:DBMAESTRO_CLIENT_ID) } else { @("-AccessTokenFilePath", '$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)') }
               java -jar "${{ parameters.agentJarPath }}" -Upgrade `
                 -ProjectName "${{ parameters.dBmaestroProjectName }}" `
                 -EnvName "Prod_Env_1" `
                 -PackageName "${{ parameters.packageName }}" `
                 -Server "$(DBMAESTRO_SERVER)" `
-                -AccessTokenFilePath "$(DBMAESTRO_ACCESS_TOKEN_FILE_PATH)"
+                @dbmAuth
               if ($LASTEXITCODE -ne 0) {
                 Write-Host "##vso[task.logissue type=error]Upgrade failed for Prod_Env_1 (exit code $LASTEXITCODE)."
                 exit $LASTEXITCODE
               }
+            env:
+              DOP_AUTOMATION_CLIENT_SECRET: $(DBMAESTRO_CLIENT_SECRET)   # secret variable; read by -AuthType Automation
             displayName: 'Upgrade: Prod_Env_1'
