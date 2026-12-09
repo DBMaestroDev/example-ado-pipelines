@@ -5,8 +5,9 @@
 # DBmaestro project (arch-db, Sandbox source-control architecture) and one
 # Git repo; they differ only in the branch they trigger on and their QA env.
 #
-# Trigger: any push to dev02 - in practice the merge of an approved pull
-# request into dev02 (set a branch policy on dev02 to require one).
+# Trigger: any push to dev02, the branch of the dev02 Dev environment (a
+# Source Control client check-in, a git push, or a merge into dev02).
+# Only this pipeline runs; the other streams' pipelines are not triggered.
 #
 # Chain: qa02 (this stream's own QA, built from the commit) -> stg -> prod -> trn
 # (each built from the previous environment's live schema) (shared by all

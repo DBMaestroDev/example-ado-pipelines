@@ -118,26 +118,26 @@ For general setup issues (missing service connections, PowerShell/Java on the ag
 
 ## 6. Several streams, one DBmaestro project (Sandbox)
 
-This is the setup for a project where several development streams share one DBmaestro project and one Git repository: each stream has its own branch, its own pipeline and its own QA database, and all streams converge on the same downstream environments. The worked example is `arch-db`; its three wrappers are in [`examples/arch-db/`](./examples/arch-db/).
+This is the setup for a project where several development environments share one DBmaestro project and one Git repository. Each Dev environment works on its own branch (`dev01`, `dev02`, `dev03`) and has its own pipeline and its own QA database; a push to that branch triggers that pipeline, and all of them converge on the same downstream environments. The worked example is `arch-db`; its three wrappers are in [`examples/arch-db/`](./examples/arch-db/).
 
 | Lane (DBmaestro env type) | Environments | Role |
 |---|---|---|
-| Dev | developer sandboxes | Sandbox source-control architecture; not a pipeline target |
+| Dev | one per stream, each on its own branch (`dev01`, `dev02`, `dev03`) | Sandbox source-control architecture; its pushes trigger the stream's pipeline; not a pipeline target |
 | Release Source | `rs` | Repository-connected source for every CustomBuild (`sourceEnvName: 'rs'`); never deployed to |
 | QA | `qa01`, `qa02`, `qa03` | One per stream |
 | UAT | `stg` | Shared |
 | Pre_Prod | `prod` | Shared |
 | Prod | `trn` | Shared, last lane, Review Package gate |
 
-| Stream branch | Pipeline file | QA | Trigger |
+| Dev branch | Pipeline file | QA | Trigger |
 |---|---|---|---|
-| `dev01` | `arch-db-dev01.yml` | `qa01` | merge into `dev01` |
-| `dev02` | `arch-db-dev02.yml` | `qa02` | merge into `dev02` |
-| `dev03` | `arch-db-dev03.yml` | `qa03` | merge into `dev03` |
+| `dev01` | `arch-db-dev01.yml` | `qa01` | push to `dev01` |
+| `dev02` | `arch-db-dev02.yml` | `qa02` | push to `dev02` |
+| `dev03` | `arch-db-dev03.yml` | `qa03` | push to `dev03` |
 
-**Trigger.** Each pipeline runs on every push to its stream branch. Protect the branch with a policy that requires a pull request (and reviewers) so that in practice the run starts when an approved pull request is merged.
+**Trigger.** Each Dev environment has its own `devNN` branch, and every push to that branch triggers that environment's pipeline only (`trigger: branches: include: [ devNN ]`). A push is a check-in from the DBmaestro Source Control client into the branch, a `git push`, or a merge into it, such as a merge forward from another branch. The other pipelines don't run. If changes must be reviewed before they reach QA, add a branch policy that requires a pull request; the run then starts when the pull request completes.
 
-**Why `sourceEnvName: 'rs'` and `sourceBranchName`.** In a Sandbox project branches are not fixed to environments, so the template can't rely on a Dev environment's branch. `rs` provides the repository; `sourceBranchName` provides the stream branch; the commit hash selects the exact revision.
+**Why `sourceEnvName: 'rs'` and `sourceBranchName`.** In a Sandbox project DBmaestro doesn't tie a branch to an environment, so the template names the branch itself. `rs` provides the repository; `sourceBranchName` names the Dev environment's branch (`devNN`); the commit hash selects the exact revision that was pushed.
 
 **Live promotion.** Only the stream's QA environment is built from the repository. Every later target is built from the previous environment's live schema (`sourceEnv`): stg from qaNN, prod from stg, trn from prod. What goes to stg is exactly what was tested in QA, not a fresh comparison against Git. Before each live build the template checks that the source environment received no other deployment through DBmaestro since this run upgraded it (it reads the activity log at the end of the source's Upgrade stage and again before the build). Changes made directly in a database, outside DBmaestro, are not detected: live promotion carries them forward. This was accepted for `arch-db`; a commit-vs-live comparison of the QA environment before promotion could be added if needed.
 
@@ -154,7 +154,7 @@ This is the setup for a project where several development streams share one DBma
 
 **Per-pipeline setup.** Each of the three pipelines needs:
 
-- the YAML file on its own stream branch (ADO reads a CI-triggered pipeline's YAML from the branch that was pushed). The three files can live on all three branches; the `/*.yml` exclusion keeps edits to them from starting a run.
+- the YAML file on its own `devNN` branch (ADO reads a CI-triggered pipeline's YAML from the branch that was pushed). The three files can live on all three branches; the `/*.yml` exclusion keeps edits to them from starting a run.
 - the pipeline variable `DBMAESTRO_SERVER` (for example `dop.dbmaestro.local:8017`) and the authentication variables: `DBMAESTRO_CLIENT_ID` plus the secret `DBMAESTRO_CLIENT_SECRET` for a DOP 26.4 OIDC automation user, or `DBMAESTRO_ACCESS_TOKEN_FILE_PATH` for a token file (README section 2). The template reads them but doesn't define them.
 - permission to use the seven ADO environments, the agent pool and the GitHub service connection.
 
