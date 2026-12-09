@@ -1,5 +1,5 @@
 # Reusable "state-based release" pipeline template.
-# Version: 2.2.0
+# Version: 2.2.1
 #
 # Builds via DBmaestro's *state-based* CustomBuild mode, which diffs the source commit
 # against each target environment's CURRENT LIVE STATE, so every environment
@@ -195,8 +195,10 @@ stages:
                   # Recorded so the Upgrade stage can confirm nothing else was deployed in between.
                   Write-Host "##vso[task.setvariable variable=lastDeployed;isOutput=true]$newest"
 
-                  # Package "<hash>-<env>", deployed as "AdHoc_<hash>-<env>_Upgrade_<timestamp>".
-                  $pattern = "(?<![0-9a-f])([0-9a-f]{7})-" + [regex]::Escape($suffix) + "(?:_|$)"
+                  # Package "<hash>-<env>", deployed as "AdHoc_<hash>-<env>_Upgrade_<timestamp>". When the same
+                  # package name is built again (a re-run for the same commit), DOP stores it as
+                  # "<hash>-<env> (Rev. N)", deployed as "AdHoc_<hash>-<env> (Rev. N)_Upgrade_<timestamp>".
+                  $pattern = "(?<![0-9a-f])([0-9a-f]{7})-" + [regex]::Escape($suffix) + "(?: \(Rev\. \d+\))?(?:_|$)"
                   $ours = $deployed | Where-Object { $_.VersionName -match $pattern } | Select-Object -First 1
                   if (-not $ours) {
                     Write-Host "##vso[task.logissue type=warning]No package built by this workflow has been deployed to $envName yet - merge-forward check skipped."

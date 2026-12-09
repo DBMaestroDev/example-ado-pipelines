@@ -45,7 +45,7 @@ extends:
 
 Every additional DBmaestro project's own source-control repo needs an equally thin copy of this wrapper (same shape, its own `dBmaestroProjectName`/`runnerPool` values) — not a copy of the whole template.
 
-### Template parameters (2.2.0)
+### Template parameters (2.2.1)
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -143,7 +143,7 @@ This is the setup for a project where several development streams share one DBma
 
 **Shared environments and `mergeForwardCheck`.** A state-based build makes the target match the commit. If `dev01` deployed a change to `stg` and `dev02` has never merged `dev01`, the `dev02` package for `stg` would silently remove that change. With `mergeForwardCheck: true` the template guards against this:
 
-1. **Before the build**, it reads the project's activity log (`-GetActivities`, last 1000 entries), takes the newest successful deployment to the target whose package is named `<hash>-<env>` (built by this workflow; recorded as `AdHoc_<hash>-<env>_Upgrade_<timestamp>`), and runs `git merge-base --is-ancestor <hash> HEAD`. If the commit isn't contained, the stage fails with "Merge forward first". The stream merges that branch into its own with an ordinary Git merge (no Source Control client step in a Sandbox project), retests in its QA, and runs again. If no package from this workflow has reached the target yet, the check is skipped with a warning.
+1. **Before the build**, it reads the project's activity log (`-GetActivities`, last 1000 entries), takes the newest successful deployment to the target whose package is named `<hash>-<env>` (built by this workflow; recorded as `AdHoc_<hash>-<env>_Upgrade_<timestamp>`, or `AdHoc_<hash>-<env> (Rev. N)_Upgrade_<timestamp>` when a re-run for the same commit built that package name again), and runs `git merge-base --is-ancestor <hash> HEAD`. If the commit isn't contained, the stage fails with "Merge forward first". The stream merges that branch into its own with an ordinary Git merge (no Source Control client step in a Sandbox project), retests in its QA, and runs again. If no package from this workflow has reached the target yet, the check is skipped with a warning.
 2. **Before the upgrade**, it reads the activity log again and fails if anything was deployed to the target since the build, because the package would no longer match the live schema. This covers two pipelines reaching the same shared environment at the same time; an ADO *Exclusive lock* check is not needed for correctness.
 
 `-GetEnvPackages` is not used: it doesn't list packages run with `-RunPackageAsAdHoc` (verified on DOP 26.4.0.14324), so it would always report an empty environment.
@@ -162,4 +162,4 @@ This is the setup for a project where several development streams share one DBma
 
 **A merge forward that changes no files doesn't start a run.** ADO's path filter needs at least one changed file outside `/*.yml`. When the merged branch brings nothing new (for example the same change was already made on both branches), run the pipeline manually.
 
-**Tested end to end** in Azure DevOps against DOP 26.4.0.14324 (`arch-db`, Example project): a push to `dev01` deployed `qa01` to `trn`. A push to `dev02` deployed `qa02` and was then stopped at `stg` with "Merge forward first … origin/dev01". After `dev01` was merged into `dev02`, the run passed every check, deployed `stg` to `trn`, and skipped `qa02` with "Nothing to deploy" because qa02 already matched.
+**Tested end to end** in Azure DevOps against DOP 26.4.0.14324 (`arch-db`, Example project): a push to `dev01` deployed `qa01` to `trn`. A push to `dev02` deployed `qa02` and was then stopped at `stg` with "Merge forward first … origin/dev01". After `dev01` was merged into `dev02`, the run passed every check, deployed `stg` to `trn`, and skipped `qa02` with "Nothing to deploy" because qa02 already matched. Live promotion was tested the same way: with no other deployment in between, stg was built from qa02 live, prod from stg and trn from prod. When another package was deployed to stg after the run upgraded it, the prod build stopped at "Confirm stg unchanged since its upgrade" with "stg changed since this run upgraded it" and nothing reached prod.
